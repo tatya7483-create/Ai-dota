@@ -12,6 +12,7 @@ Ai-dota — легковесная утилита в системном трее
 
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
@@ -56,7 +57,15 @@ COORDS_KEYS = (
 
 # Единый «флаг» потока: один сценарий за раз, чтобы тапы не перемешивались
 _flow_lock = threading.Lock()
-_text_window_active = False
+
+# Окно tkinter живёт в ОДНОМ выделенном потоке: создавать/уничтожать Tk
+# в разных потоках — частая причина редких самозакрытий процесса.
+_ui_lock = threading.Lock()
+_ui_queue = queue.Queue()
+_ui_thread = None
+_ui_pending = False
+
+_mutex_handle = None  # хендл мьютекса держим в глобальной переменной (иначе GC его закроет)
 
 ICON = None  # присваивается в main(), для уведомлений из потоков
 
@@ -81,12 +90,36 @@ def app_dir():
 
 
 CONFIG_PATH = os.path.join(app_dir(), "config.json")
+LOG_PATH = os.path.join(app_dir(), "ai_dota.log")
+
+_log_lock = threading.Lock()
+
+
+def log(message):
+    """Крошечный лог рядом с exe — для диагностики самозакрытий."""
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with _log_lock:
+            try:
+                if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 200000:
+                    os.remove(LOG_PATH)
+            except OSError:
+                pass
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write("[%s] %s\n" % (stamp, message))
+    except Exception:
+        pass  # лог не должен ломать программу
 
 
 def load_config():
     """Прочитать config.json; при первом запуске — создать с дефолтами."""
     if not os.path.exists(CONFIG_PATH):
-        save_config(DEFAULT_CONFIG)
+        try:
+            save_config(DEFAULT_CONFIG)
+        except OSError as e:
+            # каталог рядом с exe может быть защищён (Program Files и т.п.) —
+            # не роняем программу, работаем с дефолтами в памяти
+            log("не удалось создать config.json: %r" % e)
         return dict(DEFAULT_CONFIG)
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -97,6 +130,7 @@ def load_config():
         cfg.update(data)
         return cfg
     except (ValueError, OSError) as e:
+        log("config.json повреждён: %r" % e)
         raise ConfigError("config.json повреждён: %s" % e)
 
 
@@ -198,6 +232,7 @@ def _spawn(fn):
         try:
             fn()
         except Exception as e:  # последний рубеж — не роняем поток молча
+            log("фоновая задача %s: %r" % (getattr(fn, "__name__", fn), e))
             notify("Ошибка", str(e))
 
     threading.Thread(target=runner, daemon=True).start()
@@ -248,10 +283,13 @@ def do_screenshot():
 
         notify("Готово", "Скриншот отправлен в чат.")
     except (AdbError, ConfigError) as e:
+        log("скриншот: %s" % e)
         notify("Ошибка", str(e))
     except subprocess.TimeoutExpired:
+        log("скриншот: таймаут ADB")
         notify("Ошибка", "ADB: команда выполняется слишком долго.")
     except Exception as e:
+        log("скриншот: %r" % e)
         notify("Ошибка", "Скриншот: %s" % e)
     finally:
         # 6. Удаляем локальный скриншот с ПК
@@ -284,84 +322,111 @@ def send_text(cfg, text):
 
 
 def open_text_window():
-    """Небольшое topmost-окно tkinter по центру экрана (потокобезопасно)."""
-    global _text_window_active
-    if _text_window_active:
-        return
-    _text_window_active = True
-    try:
-        root = tk.Tk()
-        root.title(APP_NAME + " — текст")
-        root.attributes("-topmost", True)          # поверх всех окон
-        root.resizable(False, False)
+    """Попросить UI-поток показать окно ввода текста.
 
-        w, h = 420, 96
-        x = (root.winfo_screenwidth() - w) // 2    # по центру
-        y = (root.winfo_screenheight() - h) // 2
-        root.geometry("%dx%d+%d+%d" % (w, h, x, y))
+    Tk создаётся/уничтожается ТОЛЬКО в одном потоке (_ui_worker) —
+    частые создания Tk в разных потоках вызывали редкие краши процесса.
+    """
+    global _ui_thread, _ui_pending
+    with _ui_lock:
+        if _ui_pending:
+            return  # окно уже открыто или стоит в очереди
+        _ui_pending = True
+        if _ui_thread is None or not _ui_thread.is_alive():
+            _ui_thread = threading.Thread(
+                target=_ui_worker, daemon=True, name="ai-dota-ui"
+            )
+            _ui_thread.start()
+    _ui_queue.put("open")
 
-        label = tk.Label(root, text="Введите текст и нажмите Enter", anchor="w")
-        label.pack(fill="x", padx=10, pady=(10, 2))
-        entry = tk.Entry(root, font=("Segoe UI", 11))
-        entry.pack(fill="x", padx=10, ipady=4)
-        entry.focus_set()
 
-        result = {"error": None}
-        done = threading.Event()
+def _ui_worker():
+    """Единственный поток для tkinter: ждёт запросы и открывает окна."""
+    global _ui_pending
+    while True:
+        _ui_queue.get()
+        try:
+            _run_text_window()
+        except Exception as e:
+            log("окно ввода: %r" % e)
+            notify("Ошибка", "Окно ввода: %s" % e)
+        finally:
+            with _ui_lock:
+                _ui_pending = False
 
-        def submit(_event=None):
-            text = entry.get().strip()
-            if not text:
-                root.destroy()
-                return
-            entry.configure(state="disabled")
-            label.configure(text="Отправляю…")
 
-            def worker():
-                try:
-                    cfg = load_config()
-                    if not _flow_lock.acquire(blocking=True, timeout=60):
-                        raise ConfigError("Другая операция уже выполняется.")
-                    try:
-                        send_text(cfg, text)
-                    finally:
-                        _flow_lock.release()
-                except (AdbError, ConfigError) as e:
-                    result["error"] = str(e)
-                except Exception as e:
-                    result["error"] = "Текст: %s" % e
-                finally:
-                    done.set()
+def _run_text_window():
+    """Небольшое topmost-окно tkinter по центру экрана (только в _ui_worker)."""
+    root = tk.Tk()
+    root.title(APP_NAME + " — текст")
+    root.attributes("-topmost", True)          # поверх всех окон
+    root.resizable(False, False)
 
-            threading.Thread(target=worker, daemon=True).start()
-            # Ждём завершения ADB, не блокируя главный цикл окна
-            def poll():
-                if not done.is_set():
-                    root.after(100, poll)
-                    return
-                if result["error"]:
-                    notify("Ошибка", result["error"])
-                else:
-                    notify("Готово", "Текст отправлен в чат.")
-                try:
-                    root.destroy()
-                except Exception:
-                    pass
-            root.after(100, poll)
-            return "break"
+    w, h = 420, 96
+    x = (root.winfo_screenwidth() - w) // 2    # по центру
+    y = (root.winfo_screenheight() - h) // 2
+    root.geometry("%dx%d+%d+%d" % (w, h, x, y))
 
-        def on_escape(_event=None):
+    label = tk.Label(root, text="Введите текст и нажмите Enter", anchor="w")
+    label.pack(fill="x", padx=10, pady=(10, 2))
+    entry = tk.Entry(root, font=("Segoe UI", 11))
+    entry.pack(fill="x", padx=10, ipady=4)
+    entry.focus_set()
+
+    result = {"error": None}
+    done = threading.Event()
+
+    def submit(_event=None):
+        text = entry.get().strip()
+        if not text:
             root.destroy()
+            return
+        entry.configure(state="disabled")
+        label.configure(text="Отправляю…")
 
-        entry.bind("<Return>", submit)
-        root.bind("<Escape>", on_escape)
-        root.protocol("WM_DELETE_WINDOW", on_escape)
+        def worker():
+            try:
+                cfg = load_config()
+                if not _flow_lock.acquire(blocking=True, timeout=60):
+                    raise ConfigError("Другая операция уже выполняется.")
+                try:
+                    send_text(cfg, text)
+                finally:
+                    _flow_lock.release()
+            except (AdbError, ConfigError) as e:
+                result["error"] = str(e)
+            except Exception as e:
+                result["error"] = "Текст: %s" % e
+            finally:
+                if result["error"]:
+                    log("текст: %s" % result["error"])
+                done.set()
 
-        root.mainloop()
-    except Exception as e:
-        notify("Ошибка", "Окно ввода: %s" % e)
-    finally:
-        _text_window_active = False
+        threading.Thread(target=worker, daemon=True).start()
+        # Ждём завершения ADB, не блокируя главный цикл окна
+        def poll():
+            if not done.is_set():
+                root.after(100, poll)
+                return
+            if result["error"]:
+                notify("Ошибка", result["error"])
+            else:
+                notify("Готово", "Текст отправлен в чат.")
+            try:
+                root.destroy()
+            except Exception:
+                pass
+        root.after(100, poll)
+        return "break"
+
+    def on_escape(_event=None):
+        root.destroy()
+
+    entry.bind("<Return>", submit)
+    root.bind("<Escape>", on_escape)
+    root.protocol("WM_DELETE_WINDOW", on_escape)
+
+    root.mainloop()
 
 
 # --------------------------------------------------------------------------- #
@@ -415,6 +480,7 @@ def build_menu():
         pystray.MenuItem("Сделать скриншот и прикрепить", on_menu_screenshot, default=True),
         pystray.MenuItem("Ввести текст", on_menu_text),
         pystray.MenuItem("Настройки", on_menu_settings),
+        pystray.Menu.SEPARATOR,               # защита от случайного клика по «Выход»
         pystray.MenuItem("Выход", on_menu_exit),
     )
 
@@ -433,6 +499,7 @@ def register_hotkeys(cfg):
     except Exception as e:
         err = "Не удалось зарегистрировать хоткеи (%s / %s): %s" % (shot_key, text_key, e)
     if err:
+        log(err)
         threading.Timer(1.0, lambda: notify("Ошибка", err)).start()
 
 
@@ -442,30 +509,68 @@ def ensure_single_instance():
         return
     import ctypes
 
-    kernel32 = ctypes.windll.kernel32
-    kernel32.CreateMutexW(None, False, "Global\\AiDotaTrayMutex")
-    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-        ctypes.windll.user32.MessageBoxW(
+    global _mutex_handle
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    _mutex_handle = k32.CreateMutexW(None, False, "Global\\AiDotaTrayMutex")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.MessageBoxW.argtypes = [
+            ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint
+        ]
+        u32.MessageBoxW.restype = ctypes.c_int
+        u32.MessageBoxW(
             0, "Ai-dota уже запущен (значок в трее).", APP_NAME, 0x30
         )
         sys.exit(0)
 
 
+def _install_excepthooks():
+    """Любое необработанное исключение попадает в лог, а не исчезает молча."""
+    prev_sys = sys.excepthook
+
+    def sys_hook(tp, val, tb):
+        log("FATAL %s: %r" % (getattr(tp, "__name__", tp), val))
+        try:
+            prev_sys(tp, val, tb)
+        except Exception:
+            pass
+
+    def thread_hook(args):
+        log("THREAD %s: %r" % (getattr(args.thread, "name", "?"), args.exc_value))
+
+    sys.excepthook = sys_hook
+    threading.excepthook = thread_hook
+
+
 def main():
     global ICON
+    _install_excepthooks()
     ensure_single_instance()
+    log("запуск (frozen=%s)" % bool(getattr(sys, "frozen", False)))
 
+    cfg_error = None
     try:
         cfg = load_config()
-    except ConfigError:
-        cfg = dict(DEFAULT_CONFIG)  # уведомим позже, когда появится трей
+    except ConfigError as e:
+        cfg_error = str(e)
+        cfg = dict(DEFAULT_CONFIG)
 
     ICON = pystray.Icon(APP_NAME, make_icon_image(), APP_NAME, menu=build_menu())
     register_hotkeys(cfg)
+    if cfg_error:
+        threading.Timer(
+            1.0, lambda: notify("Ошибка", "config.json: %s" % cfg_error)
+        ).start()
 
     try:
         ICON.run()  # главный поток: цикл сообщений Windows (0% CPU в простое)
+    except Exception as e:
+        log("ЦИКЛ ТРЕЯ ЗАВЕРШИЛСЯ С ОШИБКОЙ: %r" % (e,))
+        raise
     finally:
+        log("выход")
         try:
             keyboard.unhook_all_hotkeys()
         except Exception:

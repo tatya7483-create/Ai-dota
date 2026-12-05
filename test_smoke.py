@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 
 # ---------- моки внешних библиотек (в песочнице Linux их нет/нельзя запускать) ----------
@@ -45,6 +46,7 @@ class _Icon:
 class _MenuItem:
     def __init__(self, *a, **k): pass
 class _Menu:
+    SEPARATOR = object()  # как в реальном pystray (_base.Menu.SEPARATOR)
     def __init__(self, *a, **k): pass
 pystray_mod.Icon = _Icon
 pystray_mod.MenuItem = _MenuItem
@@ -82,6 +84,7 @@ import main
 # работаем во временной папке, чтобы не засорять репозиторий
 tmp = tempfile.mkdtemp(prefix="aidota_test_")
 main.CONFIG_PATH = os.path.join(tmp, "config.json")
+main.LOG_PATH = os.path.join(tmp, "ai_dota.log")
 
 failures = []
 def check(name, cond, extra=""):
@@ -238,6 +241,7 @@ check("сначала тап поля ввода (текст), потом broadc
       and taps[1][4:] == ["1000", "1500"],
       "taps=%s bcast=%s seq=%s" % (taps, bcast, seq))
 check("паузы 0.5 (поле) и 0.5 (перед отправкой)", sleeps == [0.5, 0.5], str(sleeps))
+main.time.sleep = real_sleep  # возвращаем настоящий sleep до асинхронных тестов
 
 # 10. Иконка и меню строятся
 img = main.make_icon_image()
@@ -253,6 +257,30 @@ check("хоткеи зарегистрированы", len(keyboard_mod.hooks) =
 main.ICON = None
 main.notify("x", "y")
 check("notify без ICON не падает", True)
+
+# 13. Лог пишется
+main.log("test-line")
+check("лог пишется",
+      os.path.exists(main.LOG_PATH)
+      and "test-line" in open(main.LOG_PATH, encoding="utf-8").read())
+
+# 14. UI-поток: pending ставится, Tk падает без дисплея, pending снимается,
+#     поток переиспользуется (не создаётся заново на каждый вызов)
+check("до вызова pending=False", main._ui_pending is False)
+main.open_text_window()
+check("pending=True сразу после вызова", main._ui_pending is True)
+deadline = time.time() + 3
+while main._ui_pending and time.time() < deadline:
+    time.sleep(0.05)
+check("pending снят после отказа Tk", main._ui_pending is False)
+check("UI-поток жив", main._ui_thread is not None and main._ui_thread.is_alive())
+ui_thread_first = main._ui_thread
+main.open_text_window()
+check("повторный вызов переиспользует тот же поток", main._ui_thread is ui_thread_first)
+deadline = time.time() + 3
+while main._ui_pending and time.time() < deadline:
+    time.sleep(0.05)
+check("pending снят во второй раз", main._ui_pending is False)
 
 # cleanup
 main._run = real_run
