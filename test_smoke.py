@@ -1,0 +1,266 @@
+# -*- coding: utf-8 -*-
+"""Smoke-тест main.py с моками: конфиг, координаты, скриншот-флоу, текст."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+
+# ---------- моки внешних библиотек (в песочнице Linux их нет/нельзя запускать) ----------
+keyboard_mod = types.ModuleType("keyboard")
+keyboard_mod.hooks = []
+keyboard_mod.add_hotkey = lambda *a, **k: keyboard_mod.hooks.append((a, k))
+keyboard_mod.unhook_all_hotkeys = lambda: keyboard_mod.hooks.clear()
+sys.modules["keyboard"] = keyboard_mod
+
+mss_mod = types.ModuleType("mss")
+class _FakeShot:
+    rgb = b"\x00" * 3
+    size = (2, 2)
+class _FakeSct:
+    monitors = [None, {"left": 0, "top": 0, "width": 2, "height": 2}]
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def grab(self, mon): return _FakeShot()
+mss_mod.mss = _FakeSct
+mss_tools = types.ModuleType("mss.tools")
+def _to_png(rgb, size, output=None):
+    with open(output, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+mss_tools.to_png = _to_png
+mss_mod.tools = mss_tools
+sys.modules["mss"] = mss_mod
+sys.modules["mss.tools"] = mss_tools
+
+pystray_mod = types.ModuleType("pystray")
+class _Icon:
+    def __init__(self, *a, **k):
+        self.notices = []
+        self.stopped = False
+    def notify(self, msg, title=None): self.notices.append((title, msg))
+    def stop(self): self.stopped = True
+    def run(self): pass
+class _MenuItem:
+    def __init__(self, *a, **k): pass
+class _Menu:
+    def __init__(self, *a, **k): pass
+pystray_mod.Icon = _Icon
+pystray_mod.MenuItem = _MenuItem
+pystray_mod.Menu = _Menu
+sys.modules["pystray"] = pystray_mod
+
+pil_mod = types.ModuleType("PIL")
+pil_image = types.ModuleType("PIL.Image")
+pil_draw = types.ModuleType("PIL.ImageDraw")
+class _Img:
+    def __init__(self, *a, **k): pass
+class _Draw:
+    def __init__(self, *a, **k): pass
+    def rounded_rectangle(self, *a, **k): pass
+    def ellipse(self, *a, **k): pass
+    def rectangle(self, *a, **k): pass
+pil_image.new = lambda *a, **k: _Img()
+pil_draw.Draw = lambda *a, **k: _Draw()
+pil_mod.Image = pil_image
+pil_mod.ImageDraw = pil_draw
+sys.modules["PIL"] = pil_mod
+sys.modules["PIL.Image"] = pil_image
+sys.modules["PIL.ImageDraw"] = pil_draw
+
+# tkinter тоже мокаем (нет дисплея)
+tk_mod = types.ModuleType("tkinter")
+class _TkStub:
+    def __init__(self): raise RuntimeError("no display in sandbox")
+tk_mod.Tk = _TkStub
+sys.modules["tkinter"] = tk_mod
+
+# ---------- импорт main ----------
+import main
+
+# работаем во временной папке, чтобы не засорять репозиторий
+tmp = tempfile.mkdtemp(prefix="aidota_test_")
+main.CONFIG_PATH = os.path.join(tmp, "config.json")
+
+failures = []
+def check(name, cond, extra=""):
+    if cond:
+        print("OK   %s" % name)
+    else:
+        failures.append(name)
+        print("FAIL %s %s" % (name, extra))
+
+# 1. Первый запуск создаёт config.json с дефолтами
+cfg = main.load_config()
+check("config создан", os.path.exists(main.CONFIG_PATH))
+data = json.load(open(main.CONFIG_PATH, encoding="utf-8"))
+check("config == дефолтам", data == main.DEFAULT_CONFIG, str(data))
+
+# 2. Валидация координат: дефолты проходят
+try:
+    main.check_coords(cfg)
+    check("координаты ок", True)
+except Exception as e:
+    check("координаты ок", False, str(e))
+
+# 3. Плохие координаты -> ConfigError
+bad = dict(cfg); bad["coords_send_button"] = [0, 0]
+try:
+    main.check_coords(bad)
+    check("bad coords -> ConfigError", False, "не выброшено")
+except main.ConfigError:
+    check("bad coords -> ConfigError", True)
+bad2 = dict(cfg); bad2["coords_first_image"] = "200,1400"
+try:
+    main.check_coords(bad2)
+    check("string coords -> ConfigError", False, "не выброшено")
+except main.ConfigError:
+    check("string coords -> ConfigError", True)
+
+# 4. Повреждённый JSON -> ConfigError
+with open(main.CONFIG_PATH, "w") as f:
+    f.write("{broken")
+try:
+    main.load_config()
+    check("битый json -> ConfigError", False, "не выброшено")
+except main.ConfigError:
+    check("битый json -> ConfigError", True)
+os.remove(main.CONFIG_PATH)
+main.save_config(cfg)  # восстановить
+
+# 5. Экранирование текста
+q = main._quote_for_shell('привет "мир" $x `y` \\ конец\nперенос')
+check("экранирование", q == '"привет \\"мир\\" \\$x \\`y\\` \\\\ конец перенос"', q)
+
+# 6. ensure_device: adb devices пуст -> AdbError
+calls = []
+def fake_run(args, timeout=20):
+    calls.append(list(args))
+    class R: stdout = "List of devices attached\n\n"
+    if args[:2] == ["adb", "devices"]:
+        return R()
+    return R()
+real_run = main._run
+main._run = fake_run
+try:
+    main.ensure_device(cfg)
+    check("пустые devices -> AdbError", False, "не выброшено")
+except main.AdbError as e:
+    check("пустые devices -> AdbError", "пуст" in str(e), str(e))
+check("adb connect вызван", any(c[:2] == ["adb", "connect"] for c in calls), str(calls))
+
+# 6b. adb нашёл устройство -> ок
+def fake_run2(args, timeout=20):
+    class R: pass
+    r = R()
+    r.stdout = ("List of devices attached\n"
+                "192.168.1.1.100:5555\tdevice\n" if False else
+                "List of devices attached\n192.168.1.100:40859\tdevice\n")
+    return r
+main._run = fake_run2
+try:
+    main.ensure_device(cfg)
+    check("устройство найдено", True)
+except Exception as e:
+    check("устройство найдено", False, str(e))
+
+# 6c. FileNotFoundError -> AdbError про PATH
+def fake_run3(args, timeout=20):
+    raise FileNotFoundError("adb")
+main._run = fake_run3
+try:
+    main.ensure_device(cfg)
+    check("нет adb -> AdbError", False, "не выброшено")
+except main.AdbError as e:
+    check("нет adb -> AdbError", "PATH" in str(e), str(e))
+main._run = real_run
+
+# 7. Полный флоу скриншота с мокнутым _run (проверка последовательности команд)
+seq = []
+def fake_run_seq(args, timeout=20):
+    seq.append([str(a) for a in args])
+    class R: stdout = "List of devices attached\ndev\tdevice\n"
+    return R()
+main._run = fake_run_seq
+sleeps = []
+real_sleep = main.time.sleep
+main.time.sleep = lambda s: sleeps.append(s)
+main.notify = lambda t, m: notices.append((t, m))
+notices = []
+
+main.do_screenshot()
+
+push = [c for c in seq if c[:2] == ["adb", "push"]]
+check("push выполнен", len(push) == 1 and push[0][2].endswith("ai_dota_shot.png")
+      and push[0][3] == "/sdcard/Pictures/PC_Screenshots/latest.png", str(push))
+scan = [c for c in seq if "android.intent.action.MEDIA_SCANNER_SCAN_FILE" in c]
+check("media scan broadcast", len(scan) == 1 and
+      "file:///sdcard/Pictures/PC_Screenshots/latest.png" in scan[0], str(scan))
+taps = [c for c in seq if c[:3] == ["adb", "shell", "input"]]
+check("3 тапа: плюс, фото, поле ввода", len(taps) == 3, str(taps))
+check("3-й тап — поле ввода после фото",
+      len(taps) == 3 and taps[2][4:] == ["450", "1600"], str(taps))
+check("паузы 2.5 / 1.0 / 1.5 / 0.5", sleeps == [2.5, 1.0, 1.5, 0.5], str(sleeps))
+check("локальный скриншот удалён",
+      not os.path.exists(os.path.join(tempfile.gettempdir(), "ai_dota_shot.png")))
+check("уведомление «Готово»", any(n[1].startswith("Скриншот") for n in notices), str(notices))
+check("флоу отработал без ошибок", all("Ошибка" not in n[0] for n in notices), str(notices))
+
+# 8. Скриншот при пустых устройствах -> уведомление-ошибка, файл удалён
+seq.clear(); notices.clear(); sleeps.clear()
+def fake_run_err(args, timeout=20):
+    seq.append([str(a) for a in args])
+    class R: stdout = "List of devices attached\n\n"
+    return R()
+main._run = fake_run_err
+main.do_screenshot()
+check("ошибка -> уведомление", any("Ошибка" in n[0] for n in notices), str(notices))
+check("локальный файл удалён после ошибки",
+      not os.path.exists(os.path.join(tempfile.gettempdir(), "ai_dota_shot.png")))
+
+# 9. send_text: тап поля ввода -> broadcast -> пауза 0.5 -> tap кнопки отправки
+seq.clear(); sleeps.clear(); notices.clear()
+def fake_run_ok(args, timeout=20):
+    seq.append([str(a) for a in args])
+    class R: stdout = "List of devices attached\ndev\tdevice\n"
+    return R()
+main._run = fake_run_ok
+main.send_text(cfg, 'тест "кавычки" $x')
+taps = [c for c in seq if c[:3] == ["adb", "shell", "input"]]
+bcast = [c for c in seq if len(c) == 3 and c[1] == "shell" and c[2].startswith("am broadcast")]
+check("ADB_INPUT_TEXT broadcast", len(bcast) == 1 and
+      'ADB_INPUT_TEXT --es msg "тест \\"кавычки\\" \\$x"' in bcast[0][2], str(bcast))
+check("сначала тап поля ввода (текст), потом broadcast, потом send",
+      len(taps) == 2
+      and taps[0][4:] == ["450", "1700"]
+      and seq.index(taps[0]) < seq.index(bcast[0]) < seq.index(taps[1])
+      and taps[1][4:] == ["1000", "1500"],
+      "taps=%s bcast=%s seq=%s" % (taps, bcast, seq))
+check("паузы 0.5 (поле) и 0.5 (перед отправкой)", sleeps == [0.5, 0.5], str(sleeps))
+
+# 10. Иконка и меню строятся
+img = main.make_icon_image()
+check("иконка создаётся", img is not None)
+menu = main.build_menu()
+check("меню строится", menu is not None)
+
+# 11. Регистрация хоткеев
+main.register_hotkeys(cfg)
+check("хоткеи зарегистрированы", len(keyboard_mod.hooks) == 2, str(keyboard_mod.hooks))
+
+# 12. notify не падает без ICON
+main.ICON = None
+main.notify("x", "y")
+check("notify без ICON не падает", True)
+
+# cleanup
+main._run = real_run
+main.time.sleep = real_sleep
+shutil.rmtree(tmp, ignore_errors=True)
+
+print()
+if failures:
+    print("FAILED: %s" % failures)
+    sys.exit(1)
+print("ALL TESTS PASSED")
