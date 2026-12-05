@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# Локальные настройки пользователя (создаётся при первом запуске)
+config.json
+
+# Скриншоты
+*.png
