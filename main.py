@@ -235,7 +235,11 @@ def _spawn(fn):
             log("фоновая задача %s: %r" % (getattr(fn, "__name__", fn), e))
             notify("Ошибка", str(e))
 
-    threading.Thread(target=runner, daemon=True).start()
+    try:
+        threading.Thread(target=runner, daemon=True).start()
+    except Exception as e:
+        log("не удалось запустить поток %s: %r" % (getattr(fn, "__name__", fn), e))
+        notify("Ошибка", str(e))
 
 
 # --------------------------------------------------------------------------- #
@@ -247,6 +251,7 @@ def do_screenshot():
         notify("Занято", "Предыдущая операция ещё выполняется.")
         return
     local = os.path.join(tempfile.gettempdir(), "ai_dota_shot.png")
+    log("скриншот: старт")
     try:
         cfg = load_config()
         ensure_device(cfg)
@@ -256,6 +261,7 @@ def do_screenshot():
         with mss.mss() as sct:
             shot = sct.grab(sct.monitors[0])  # монитор 0 = все мониторы
             to_png(shot.rgb, shot.size, output=local)
+        log("скриншот: снимок снят")
 
         # 2. push на телефон
         _run(["adb", "shell", "mkdir", "-p", REMOTE_DIR])
@@ -267,6 +273,7 @@ def do_screenshot():
             "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
             "-d", "file://" + REMOTE_FILE,
         ])
+        log("скриншот: push + медиасканер ок")
 
         # 4. Умное ожидание: Android индексирует файл (2.5 с из диапазона 2–3)
         time.sleep(2.5)
@@ -280,6 +287,7 @@ def do_screenshot():
         # Автонажатие на поле ввода (координаты «после фото» из config.json)
         _tap(cfg, "coords_input_after_photo")
         time.sleep(0.5)                   # поле фокусируется, клавиатура открывается
+        log("скриншот: тапы ок")
 
         notify("Готово", "Скриншот отправлен в чат.")
     except (AdbError, ConfigError) as e:
@@ -306,6 +314,7 @@ def do_screenshot():
 # --------------------------------------------------------------------------- #
 
 def send_text(cfg, text):
+    log("текст: отправка начата")
     ensure_device(cfg)
     check_coords(cfg)
     # 1. Сначала нажать поле ввода (координаты «при тексте» из config.json)
@@ -319,6 +328,7 @@ def send_text(cfg, text):
     time.sleep(0.5)
     # 3. Кнопка «Отправить»
     _tap(cfg, "coords_send_button")
+    log("текст: тапы и broadcast ок")
 
 
 def open_text_window():
@@ -337,6 +347,7 @@ def open_text_window():
                 target=_ui_worker, daemon=True, name="ai-dota-ui"
             )
             _ui_thread.start()
+    log("текст: запрос окна ввода")
     _ui_queue.put("open")
 
 
@@ -426,6 +437,7 @@ def _run_text_window():
     root.bind("<Escape>", on_escape)
     root.protocol("WM_DELETE_WINDOW", on_escape)
 
+    log("текст: окно открыто, ждёт ввода")
     root.mainloop()
 
 
