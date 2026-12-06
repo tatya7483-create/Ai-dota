@@ -235,6 +235,23 @@ check("сначала тап поля ввода (текст), потом broadc
       and taps[1][4:] == ["1000", "1500"],
       "taps=%s bcast=%s seq=%s" % (taps, bcast, seq))
 check("паузы 0.5 (поле) и 0.5 (перед отправкой)", sleeps == [0.5, 0.5], str(sleeps))
+
+# 9b. just_send (Ctrl+Shift+F): тап поля -> пауза 0.5 -> тап «Отправить», без broadcast
+seq.clear(); sleeps.clear(); notices.clear()
+main.just_send()
+taps = [c for c in seq if c[:3] == ["adb", "shell", "input"]]
+check("just_send: ровно 2 тапа (поле + отправка)",
+      len(taps) == 2
+      and taps[0][4:] == ["450", "1700"]
+      and taps[1][4:] == ["1000", "1500"], str(taps))
+check("just_send: без ADB_INPUT_TEXT",
+      not any("ADB_INPUT_TEXT" in " ".join(c) for c in seq), str(seq))
+check("just_send: пауза 0.5", sleeps == [0.5], str(sleeps))
+check("just_send: уведомление Готово",
+      any(n[0] == "Готово" for n in notices), str(notices))
+check("hotkey_quick_send в дефолтах",
+      main.DEFAULT_CONFIG.get("hotkey_quick_send") == "ctrl+shift+f")
+
 main.time.sleep = real_sleep  # возвращаем настоящий sleep до асинхронных тестов
 
 # 10. Иконка и меню строятся

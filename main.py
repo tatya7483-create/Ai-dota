@@ -38,6 +38,7 @@ DEFAULT_CONFIG = {
     "phone_port": "40859",
     "hotkey_screenshot": "ctrl+shift+a",
     "hotkey_text": "ctrl+shift+d",
+    "hotkey_quick_send": "ctrl+shift+f",
     "coords_plus_button": [1000, 1500],
     "coords_first_image": [200, 1400],
     "coords_send_button": [1000, 1500],
@@ -330,6 +331,34 @@ def send_text(cfg, text):
     log("текст: тапы и broadcast ок")
 
 
+def just_send():
+    """Ctrl+Shift+F: без окна — просто отправить то, что уже набрано на телефоне."""
+    if not _flow_lock.acquire(blocking=False):
+        notify("Занято", "Предыдущая операция ещё выполняется.")
+        return
+    log("быстрая отправка: старт")
+    try:
+        cfg = load_config()
+        ensure_device(cfg)
+        check_coords(cfg)
+        _tap(cfg, "coords_input_before_text")   # фокус на поле ввода
+        time.sleep(0.5)
+        _tap(cfg, "coords_send_button")         # кнопка «Отправить»
+        log("быстрая отправка: ок")
+        notify("Готово", "Сообщение отправлено.")
+    except (AdbError, ConfigError) as e:
+        log("быстрая отправка: %s" % e)
+        notify("Ошибка", str(e))
+    except subprocess.TimeoutExpired:
+        log("быстрая отправка: таймаут ADB")
+        notify("Ошибка", "ADB: команда выполняется слишком долго.")
+    except Exception as e:
+        log("быстрая отправка: %r" % e)
+        notify("Ошибка", "Отправка: %s" % e)
+    finally:
+        _flow_lock.release()
+
+
 def open_text_window():
     """Попросить UI-поток показать окно ввода текста.
 
@@ -604,9 +633,11 @@ def register_hotkeys(cfg):
     """Собрать хоткеи из config.json и запустить поток RegisterHotKey."""
     shot_key = str(cfg.get("hotkey_screenshot") or DEFAULT_CONFIG["hotkey_screenshot"])
     text_key = str(cfg.get("hotkey_text") or DEFAULT_CONFIG["hotkey_text"])
+    quick_key = str(cfg.get("hotkey_quick_send") or DEFAULT_CONFIG["hotkey_quick_send"])
     entries = [
         (shot_key, lambda: _dispatch_hotkey("скриншот", do_screenshot)),
         (text_key, lambda: _dispatch_hotkey("текст", open_text_window)),
+        (quick_key, lambda: _dispatch_hotkey("отправка", just_send)),
     ]
     try:
         parsed = []
@@ -620,7 +651,8 @@ def register_hotkeys(cfg):
         return
 
     if sys.platform != "win32":
-        log("хоткеи: не Windows — регистрация пропущена (%s, %s)" % (shot_key, text_key))
+        log("хоткеи: не Windows — регистрация пропущена (%s, %s, %s)"
+            % (shot_key, text_key, quick_key))
         return
 
     global _hotkey_thread
@@ -631,7 +663,8 @@ def register_hotkeys(cfg):
             target=_hotkey_worker, args=(parsed,), daemon=True, name="ai-dota-hotkeys"
         )
         _hotkey_thread.start()
-    log("хоткеи: поток регистрации запущен (%s, %s)" % (shot_key, text_key))
+    log("хоткеи: поток регистрации запущен (%s, %s, %s)"
+        % (shot_key, text_key, quick_key))
 
 
 def ensure_single_instance():
