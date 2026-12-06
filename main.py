@@ -393,21 +393,37 @@ def open_text_window():
 
 
 def _ui_worker():
-    """Единственный поток для tkinter: ждёт запросы и открывает окна."""
+    """Единственный поток для tkinter: ОДНО корневое окно на весь цикл работы.
+
+    Окно не уничтожается, а только скрывается (withdraw). Журнал Windows
+    показал падение с модулем tcl86t.dll (0x80000003 / 0xc000041d — паника
+    Tcl): повторные Tk()/destroy() и любые сообщения в уже уничтоженный
+    Tcl-интерпретатор — классический источник таких крашей. Теперь
+    интерпретатор живёт всегда.
+    """
     global _ui_pending
+    root = None
     while True:
         _ui_queue.get()
         try:
-            _run_text_window()
+            if root is None:
+                root = _build_text_window()
+            _show_text_window(root)
         except Exception as e:
             log("окно ввода: %r" % e)
             notify("Ошибка", "Окно ввода: %s" % e)
+            if root is not None:
+                try:
+                    root.destroy()  # только при реальной ошибке
+                except Exception as e2:
+                    log("окно ввода: destroy: %r" % e2)
+                root = None
         finally:
             with _ui_lock:
                 _ui_pending = False
 
 
-def _focus_text_window(root, entry):
+def _focus_text_window(root, entry, state=None):
     """Сделать окно ввода активным сразу — без клика по нему и без Alt+Tab.
 
     Простого focus_set() мало: окно создаётся в фоновом потоке, а если
@@ -484,17 +500,22 @@ def _focus_text_window(root, entry):
                     user32.AttachThreadInput(cur, fg_tid, False)
 
         _grab()
-        root.after(250, _grab)   # страховка: окно могло не получить фокус сразу
-        root.after(700, _grab)   # вторая попытка, если игра «перетянула» обратно
+        ids = [
+            root.after(250, _grab),   # страховка: окно могло не получить фокус
+            root.after(700, _grab),   # вторая попытка, если игра «перетянула»
+        ]
+        if state is not None:
+            state["focus_afters"] = ids
     except Exception as e:
         log("фокус окна (win32): %r" % e)
 
 
-def _run_text_window():
-    """Небольшое topmost-окно tkinter по центру экрана (только в _ui_worker)."""
+def _build_text_window():
+    """Создать корневое окно ОДИН раз (только в _ui_worker). Не уничтожается."""
     root = tk.Tk()
+    root.withdraw()                      # скрыто до первого запроса (без вспышки)
     root.title(APP_NAME + " — текст")
-    root.attributes("-topmost", True)          # поверх всех окон
+    root.attributes("-topmost", True)    # поверх всех окон
     root.resizable(False, False)
 
     w, h = 420, 96
@@ -506,18 +527,46 @@ def _run_text_window():
     label.pack(fill="x", padx=10, pady=(10, 2))
     entry = tk.Entry(root, font=("Segoe UI", 11))
     entry.pack(fill="x", padx=10, ipady=4)
-    entry.focus_set()
 
-    result = {"error": None}
-    done = threading.Event()
+    state = {"closed": True, "poll_id": None, "focus_afters": []}
+    root.ai_state = state
+    root.ai_entry = entry
+    root.ai_label = label
+
+    def _close(*_args):
+        """Скрыть окно, НЕ уничтожая Tcl-интерпретатор."""
+        state["closed"] = True
+        for key in ("poll_id",):
+            after_id = state.get(key)
+            if after_id is not None:
+                try:
+                    root.after_cancel(after_id)
+                except Exception:
+                    pass
+                state[key] = None
+        for after_id in state.get("focus_afters") or []:
+            try:
+                root.after_cancel(after_id)
+            except Exception:
+                pass
+        state["focus_afters"] = []
+        try:
+            root.withdraw()
+        except Exception as e:
+            log("окно ввода: withdraw: %r" % e)
+
+    root.ai_close = _close
 
     def submit(_event=None):
         text = entry.get().strip()
         if not text:
-            root.destroy()
+            _close()
             return
         entry.configure(state="disabled")
         label.configure(text="Отправляю…")
+
+        done = threading.Event()
+        result = {"error": None}
 
         def worker():
             try:
@@ -538,32 +587,48 @@ def _run_text_window():
                 done.set()
 
         threading.Thread(target=worker, daemon=True).start()
-        # Ждём завершения ADB, не блокируя главный цикл окна
+        # Ждём завершения ADB, не блокируя цикл событий окна
         def poll():
             if not done.is_set():
-                root.after(100, poll)
+                state["poll_id"] = root.after(100, poll)
                 return
             if result["error"]:
                 notify("Ошибка", result["error"])
             else:
                 notify("Готово", "Текст отправлен в чат.")
-            try:
-                root.destroy()
-            except Exception:
-                pass
-        root.after(100, poll)
+            _close()
+
+        state["poll_id"] = root.after(100, poll)
         return "break"
 
-    def on_escape(_event=None):
-        root.destroy()
-
     entry.bind("<Return>", submit)
-    root.bind("<Escape>", on_escape)
-    root.protocol("WM_DELETE_WINDOW", on_escape)
+    root.bind("<Escape>", lambda e: _close())
+    root.protocol("WM_DELETE_WINDOW", _close)
+    return root
 
-    _focus_text_window(root, entry)      # окно активно сразу, без клика/Alt+Tab
+
+def _show_text_window(root):
+    """Показать окно и крутить цикл событий, пока оно не закрыто (_close)."""
+    state = root.ai_state
+    entry, label = root.ai_entry, root.ai_label
+
+    state["closed"] = False
+    state["poll_id"] = None
+    state["focus_afters"] = []
+    try:
+        entry.configure(state="normal")   # на случай «нештатного» прошлого закрытия
+    except Exception:
+        pass
+    entry.delete(0, "end")
+    label.configure(text="Введите текст и нажмите Enter")
+
+    root.deiconify()
+    _focus_text_window(root, entry, state)  # окно активно сразу, без клика/Alt+Tab
     log("текст: окно открыто, ждёт ввода")
-    root.mainloop()
+    while not state["closed"]:
+        root.update()
+        time.sleep(0.01)
+    log("текст: окно закрыто")
 
 
 # --------------------------------------------------------------------------- #
