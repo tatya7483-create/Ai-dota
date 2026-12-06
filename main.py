@@ -256,11 +256,24 @@ def do_screenshot():
         cfg = load_config()
         ensure_device(cfg)
         check_coords(cfg)
+        log("скриншот: конфиг и устройство ок")
 
-        # 1. Скриншот всего экрана ПК (mss — максимально легковесно)
-        with mss.mss() as sct:
-            shot = sct.grab(sct.monitors[0])  # монитор 0 = все мониторы
-            to_png(shot.rgb, shot.size, output=local)
+        # 1. Скриншот всего экрана ПК (mss — максимально легковесно).
+        #    В эксклюзивном fullscreen (игры) mss может падать — есть запасной путь.
+        try:
+            with mss.mss() as sct:
+                log("скриншот: мониторы перечислены")
+                shot = sct.grab(sct.monitors[0])  # монитор 0 = все мониторы
+                log("скриншот: кадр захвачен")
+                to_png(shot.rgb, shot.size, output=local)
+        except Exception as e:
+            log("скриншот: mss не смог (%r), пробую ImageGrab" % e)
+            from PIL import ImageGrab
+            try:
+                img = ImageGrab.grab(all_screens=True)
+            except TypeError:
+                img = ImageGrab.grab()  # старый Pillow без all_screens
+            img.save(local, "PNG")
         log("скриншот: снимок снят")
 
         # 2. push на телефон
