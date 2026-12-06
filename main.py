@@ -20,7 +20,6 @@ import threading
 import time
 import tkinter as tk
 
-import keyboard
 import mss
 from mss.tools import to_png
 import pystray
@@ -481,10 +480,6 @@ def on_menu_settings(icon, item):
 
 def on_menu_exit(icon, item):
     log("нажат пункт меню «Выход»")
-    try:
-        keyboard.unhook_all_hotkeys()
-    except Exception:
-        pass
     icon.stop()
 
 
@@ -502,18 +497,141 @@ def build_menu():
 #  Горячие клавиши и запуск
 # --------------------------------------------------------------------------- #
 
+# --------------------------------------------------------------------------- #
+#  Горячие клавиши: нативный Win32 RegisterHotKey
+#
+#  Раньше использовалась библиотека keyboard (глобальный хук WH_KEYBOARD_LL) —
+#  именно этот нативный код выполняется в момент нажатия и часто рвётся
+#  антивирусами/античитами. RegisterHotKey: без хуков, без админа, без deps.
+# --------------------------------------------------------------------------- #
+
+MOD_KEYS = {"ctrl": 0x0002, "shift": 0x0004, "alt": 0x0001, "win": 0x0008}
+_MOD_NOREPEAT = 0x4000  # не дребезжать при удержании
+_WM_HOTKEY = 0x0312
+
+_hotkey_lock = threading.Lock()
+_hotkey_thread = None
+_hotkey_callbacks = {}
+
+
+def _parse_hotkey(combo):
+    """'ctrl+shift+a' -> (модификаторы, vk-код). Неверный формат — ValueError."""
+    mods = 0
+    vk = None
+    for token in str(combo).lower().split("+"):
+        token = token.strip()
+        if not token:
+            continue
+        if token in MOD_KEYS:
+            mods |= MOD_KEYS[token]
+        elif len(token) == 1 and token.isascii():
+            vk = ord(token.upper())
+        elif token.startswith("f") and token[1:].isdigit() and 1 <= int(token[1:]) <= 24:
+            vk = 0x70 + int(token[1:]) - 1
+        else:
+            raise ValueError("неизвестная клавиша %r в хоткее %r" % (token, combo))
+    if vk is None:
+        raise ValueError("нет клавиши в хоткее %r" % combo)
+    return mods, vk
+
+
+def _dispatch_hotkey(name, fn):
+    """Вызывается в потоке сообщений: зафиксировать в логе и запустить задачу."""
+    log("хоткей «%s» сработал" % name)
+    _spawn(fn)
+
+
+def _hotkey_worker(parsed):
+    """Регистрирует хоткеи и крутит цикл сообщений Windows (WM_HOTKEY)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _MSG(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("message", wintypes.UINT),
+            ("wParam", wintypes.WPARAM),
+            ("lParam", wintypes.LPARAM),
+            ("time", wintypes.DWORD),
+            ("pt", wintypes.POINT),
+        ]
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.RegisterHotKey.argtypes = [
+        wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT
+    ]
+    user32.RegisterHotKey.restype = wintypes.BOOL
+    user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.UnregisterHotKey.restype = wintypes.BOOL
+    user32.GetMessageW.argtypes = [
+        ctypes.POINTER(_MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT
+    ]
+    user32.GetMessageW.restype = ctypes.c_int
+
+    registered = []
+    for index, (combo, mods, vk, callback) in enumerate(parsed, start=1):
+        if user32.RegisterHotKey(None, index, mods | _MOD_NOREPEAT, vk):
+            _hotkey_callbacks[index] = callback
+            registered.append(index)
+        else:
+            err = ctypes.get_last_error()
+            log("хоткей %s: RegisterHotKey провален (err=%d, возможно занят)" % (combo, err))
+            notify("Ошибка", "Хоткей «%s» уже занят другой программой." % combo)
+    log("хоткеи зарегистрированы: %d из %d" % (len(registered), len(parsed)))
+    if not registered:
+        return
+
+    msg = _MSG()
+    while True:
+        r = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+        if r <= 0:  # 0 = WM_QUIT, -1 = ошибка
+            break
+        if msg.message == _WM_HOTKEY:
+            callback = _hotkey_callbacks.get(int(msg.wParam))
+            if callback is not None:
+                try:
+                    callback()
+                except Exception as e:
+                    log("хоткей: ошибка диспетчеризации: %r" % e)
+
+    for index in registered:
+        user32.UnregisterHotKey(None, index)
+    _hotkey_callbacks.clear()
+    log("хоткеи: цикл сообщений завершён")
+
+
 def register_hotkeys(cfg):
+    """Собрать хоткеи из config.json и запустить поток RegisterHotKey."""
     shot_key = str(cfg.get("hotkey_screenshot") or DEFAULT_CONFIG["hotkey_screenshot"])
     text_key = str(cfg.get("hotkey_text") or DEFAULT_CONFIG["hotkey_text"])
-    err = None
+    entries = [
+        (shot_key, lambda: _dispatch_hotkey("скриншот", do_screenshot)),
+        (text_key, lambda: _dispatch_hotkey("текст", open_text_window)),
+    ]
     try:
-        keyboard.add_hotkey(shot_key, lambda: _spawn(do_screenshot), suppress=False)
-        keyboard.add_hotkey(text_key, lambda: _spawn(open_text_window), suppress=False)
-    except Exception as e:
-        err = "Не удалось зарегистрировать хоткеи (%s / %s): %s" % (shot_key, text_key, e)
-    if err:
+        parsed = []
+        for combo, callback in entries:
+            mods, vk = _parse_hotkey(combo)
+            parsed.append((combo, mods, vk, callback))
+    except ValueError as e:
+        err = "Плохой хоткей в config.json: %s" % e
         log(err)
         threading.Timer(1.0, lambda: notify("Ошибка", err)).start()
+        return
+
+    if sys.platform != "win32":
+        log("хоткеи: не Windows — регистрация пропущена (%s, %s)" % (shot_key, text_key))
+        return
+
+    global _hotkey_thread
+    with _hotkey_lock:
+        if _hotkey_thread is not None and _hotkey_thread.is_alive():
+            return
+        _hotkey_thread = threading.Thread(
+            target=_hotkey_worker, args=(parsed,), daemon=True, name="ai-dota-hotkeys"
+        )
+        _hotkey_thread.start()
+    log("хоткеи: поток регистрации запущен (%s, %s)" % (shot_key, text_key))
 
 
 def ensure_single_instance():
@@ -573,7 +691,6 @@ def main():
     ICON = pystray.Icon(APP_NAME, make_icon_image(), APP_NAME, menu=build_menu())
     log("трей создан")
     register_hotkeys(cfg)
-    log("хоткеи зарегистрированы")
     if cfg_error:
         threading.Timer(
             1.0, lambda: notify("Ошибка", "config.json: %s" % cfg_error)
@@ -590,10 +707,6 @@ def main():
         raise
     finally:
         log("цикл трея завершён, выход")
-        try:
-            keyboard.unhook_all_hotkeys()
-        except Exception:
-            pass
 
 
 if __name__ == "__main__":

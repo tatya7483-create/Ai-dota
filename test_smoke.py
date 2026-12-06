@@ -10,12 +10,6 @@ import time
 import types
 
 # ---------- моки внешних библиотек (в песочнице Linux их нет/нельзя запускать) ----------
-keyboard_mod = types.ModuleType("keyboard")
-keyboard_mod.hooks = []
-keyboard_mod.add_hotkey = lambda *a, **k: keyboard_mod.hooks.append((a, k))
-keyboard_mod.unhook_all_hotkeys = lambda: keyboard_mod.hooks.clear()
-sys.modules["keyboard"] = keyboard_mod
-
 mss_mod = types.ModuleType("mss")
 class _FakeShot:
     rgb = b"\x00" * 3
@@ -249,9 +243,25 @@ check("иконка создаётся", img is not None)
 menu = main.build_menu()
 check("меню строится", menu is not None)
 
-# 11. Регистрация хоткеев
-main.register_hotkeys(cfg)
-check("хоткеи зарегистрированы", len(keyboard_mod.hooks) == 2, str(keyboard_mod.hooks))
+# 11. Хоткеи: парсер комбо + диспетчеризация + отказоустойчивость на Linux
+mods, vk = main._parse_hotkey("ctrl+shift+a")
+check("парсер ctrl+shift+a", mods == 0x0002 | 0x0004 and vk == 0x41, str((mods, vk)))
+mods2, vk2 = main._parse_hotkey("CTRL+shift+f5")
+check("парсер CTRL+shift+f5", mods2 == 6 and vk2 == 0x74, str((mods2, vk2)))
+for bad in ("ctrl+shit", "ctrl+shift", "f25"):
+    try:
+        main._parse_hotkey(bad)
+        check("плохой хоткей %r -> ValueError" % bad, False, "не выброшено")
+    except ValueError:
+        check("плохой хоткей %r -> ValueError" % bad, True)
+main.register_hotkeys(cfg)   # в Linux — только лог и выход, без падения
+check("register_hotkeys не падает не на Windows", True)
+fired = []
+main._dispatch_hotkey("тест", lambda: fired.append(1))
+deadline = time.time() + 2
+while not fired and time.time() < deadline:
+    time.sleep(0.01)
+check("диспетчер запускает задачу", fired == [1], str(fired))
 
 # 12. notify не падает без ICON
 main.ICON = None
