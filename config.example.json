@@ -1,0 +1,11 @@
+{
+    "phone_ip": "192.168.1.100",
+    "phone_port": "40859",
+    "hotkey_screenshot": "ctrl+shift+a",
+    "hotkey_text": "ctrl+shift+d",
+    "coords_plus_button": [1000, 1500],
+    "coords_first_image": [200, 1400],
+    "coords_send_button": [1000, 1500],
+    "coords_input_after_photo": [450, 1600],
+    "coords_input_before_text": [450, 1700]
+}

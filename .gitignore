@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# Локальные настройки пользователя (создаётся при первом запуске)
+config.json
+
+# Диагностический лог
+ai_dota.log
+ai_dota.log.bad
+config.json.bad
+
+# Скриншоты
+*.png
