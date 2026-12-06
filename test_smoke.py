@@ -309,6 +309,27 @@ while main._ui_pending and time.time() < deadline:
     time.sleep(0.05)
 check("pending снят во второй раз", main._ui_pending is False)
 
+# 15. Фокус окна: базовый путь (tk) вызывается, win32-часть на Linux пропускается
+class _RootStub:
+    def __init__(self): self.calls = []
+    def update(self): self.calls.append("update")
+    def lift(self): self.calls.append("lift")
+    def attributes(self, *a): self.calls.append("attributes")
+    def focus_force(self): self.calls.append("focus_force")
+    def after(self, *a): self.calls.append("after")
+    def winfo_id(self): return 1
+
+class _EntryStub:
+    def __init__(self): self.calls = []
+    def focus_set(self): self.calls.append("focus_set")
+
+_rs, _es = _RootStub(), _EntryStub()
+main._focus_text_window(_rs, _es)
+check("фокус: update/lift/attributes/focus_force/focus_set",
+      _rs.calls == ["update", "lift", "attributes", "focus_force"]
+      and _es.calls == ["focus_set"],
+      "root=%s entry=%s" % (_rs.calls, _es.calls))
+
 # cleanup
 main._run = real_run
 main.time.sleep = real_sleep

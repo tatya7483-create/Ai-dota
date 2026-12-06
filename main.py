@@ -394,6 +394,89 @@ def _ui_worker():
                 _ui_pending = False
 
 
+def _focus_text_window(root, entry):
+    """Сделать окно ввода активным сразу — без клика по нему и без Alt+Tab.
+
+    Простого focus_set() мало: окно создаётся в фоновом потоке, а если
+    впереди игра — Windows не отдаёт фокус «сама». Используем аналог Alt+Tab:
+    AttachThreadInput к текущему foreground-потоку + SetForegroundWindow.
+    """
+    # --- базовый tkinter-путь (работает на любой платформе) ---
+    try:
+        root.update()                      # окно успевает отрисоваться/замапиться
+    except Exception:
+        pass
+    try:
+        root.lift()
+        root.attributes("-topmost", True)  # ещё раз подтверждаем «поверх всех»
+        root.focus_force()
+        entry.focus_set()
+    except Exception as e:
+        log("фокус окна (tk): %r" % e)
+
+    if sys.platform != "win32":
+        return
+
+    # --- захват foreground у Windows/игры ---
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
+        ]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.AttachThreadInput.argtypes = [
+            wintypes.DWORD, wintypes.DWORD, wintypes.BOOL
+        ]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        k32.GetCurrentThreadId.restype = wintypes.DWORD
+
+        def _hwnd():
+            h = user32.GetAncestor(root.winfo_id(), 2)  # GA_ROOT
+            return h or root.winfo_id()
+
+        def _grab():
+            h = _hwnd()
+            if not h:
+                return
+            fg = user32.GetForegroundWindow()
+            if fg == h:
+                return
+            cur = k32.GetCurrentThreadId()
+            fg_tid = 0
+            attached = False
+            if fg:
+                pid = wintypes.DWORD()
+                fg_tid = user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+                if fg_tid and fg_tid != cur:
+                    attached = bool(user32.AttachThreadInput(cur, fg_tid, True))
+            try:
+                user32.BringWindowToTop(h)
+                user32.SetForegroundWindow(h)
+                root.focus_force()
+                entry.focus_set()
+            finally:
+                if attached:
+                    user32.AttachThreadInput(cur, fg_tid, False)
+
+        _grab()
+        root.after(250, _grab)   # страховка: окно могло не получить фокус сразу
+        root.after(700, _grab)   # вторая попытка, если игра «перетянула» обратно
+    except Exception as e:
+        log("фокус окна (win32): %r" % e)
+
+
 def _run_text_window():
     """Небольшое topmost-окно tkinter по центру экрана (только в _ui_worker)."""
     root = tk.Tk()
@@ -465,6 +548,7 @@ def _run_text_window():
     root.bind("<Escape>", on_escape)
     root.protocol("WM_DELETE_WINDOW", on_escape)
 
+    _focus_text_window(root, entry)      # окно активно сразу, без клика/Alt+Tab
     log("текст: окно открыто, ждёт ввода")
     root.mainloop()
 
